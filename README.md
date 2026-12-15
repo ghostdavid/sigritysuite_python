@@ -2,6 +2,8 @@
 
 从外部启动任务，可查[各工具的批处理参数](#批处理命令行参数)或[Windows 下启动 PowerSI 的示例](#外部启动示例以-powersi-为例)。要复用已打开的会话并保持窗口可操作，见[向原窗口单向发送命令](#向原窗口单向发送命令)。排查结果时可查[步骤进度的含义](#启动器看到的状态分别说明什么)和[Touchstone 导出的同名文件](#touchstone-导出处理同名-ckt-文件)。
 
+处理 S 参数时，先[核对网络和活动视图](#在原视图中更新-s-参数曲线)，再查[串扰表达式的写法与偏差](#串扰功率和与差分系数)或[频率标记的用法](#频率标记的位置与更新)。
+
 ## 按模块查 API
 
 以下六份官方模块文档导出自 **Sigrity and Systems Analysis 2026.1 系列** Python 环境。下载后用浏览器打开对应 HTML，搜索类名或函数名即可查看参数和返回值。离线查阅不需要安装 Cadence；执行示例则需要支持相应接口或启动参数的工具，并自行准备脚本和工程文件。
@@ -170,26 +172,42 @@ layout = LayoutPath(os.environ["POWERSI_LAYOUT"])
 
 ## 向原窗口单向发送命令
 
-**外部工具只需发命令、结果留在 Cadence 窗口时，沿用同一会话：发送端一次写出完整请求，接收线程只排队，由运行 `-py` 入口的脚本线程串行调用 Cadence API。** 用户已在 `psxt_cal_sigrity` v1.0.6 的目标环境实测确认：加载 S 参数后点击计算，Cadence 无响应的问题已修复。
+结果留在 Cadence 窗口时，可以在启动器创建的会话里加载一次网络，随后只发送操作和参数。**如果发送端已经返回，Cadence 窗口仍无响应，先查哪个线程在调用 `curvedb`。** 目标环境实测，在 GUI 定时器回调里加载文件或计算曲线曾导致窗口无响应。把两类调用移回 `-py` 入口线程后，窗口恢复响应。
 
-**为什么只改发送端不够？** 早期版本在 GUI 定时器中调用 `curvedb.load_curve_files`，曾卡在加载。把加载移回 `-py` 入口直接执行后，网络能够正常打开。v1.0.5 已经是单向发送，但计算仍在 Qt 或 Win32 定时器回调中执行：32 端口、单端 Victim 1、FEXT 18 和 19、NEXT 空时，工具显示「PSFEXT 命令已发送」，Cadence 仍无响应。两次修复都要看 **Cadence 在哪里执行 API**；单看发送日志无法确定旧版卡在哪条调用。
-
-### 同类工具的调用顺序
-
-1. **建立会话并确认加载。** 在本工具启动的可见 Cadence 进程中，由 `-py` 入口依次调用 `load_curve_files`、`find_network`、`select_matrix_element`、`get_view_manager`、`display_all_curves(False, {'Network': path})`。各步可以报告进度，不等外部逐条确认；最后一步正常返回、计算通道就绪后才开放计算。后续复用原进程、连接和已加载网络。
-2. **一次操作发送一份任务。** 控制工具在后台把本次操作和参数写入已认证连接，写完即恢复界面，只显示「命令已发送」。计算不等待逐步确认、完成回执或窗口退出，不重复发送加载命令。发送中断时保留原窗口供核对，不自动重发可能已执行的操作。
-3. **收包和执行分开。** Cadence 后台接收线程校验完整请求和任务序号，放入有界的先进先出队列。常驻的 `-py` 脚本线程取出一份任务并执行完，再处理下一份。每个独立的曲线命令块都先执行 `import curvedb` 和 `viewMgr = curvedb.get_view_manager()`，随后按既定顺序删旧曲线、按本次选择创建公式。不要让收包线程或 Qt / Win32 定时器回调执行这些 `curvedb` 调用。
-4. **等待任务时也要处理窗口事件。** `-py` 线程用短超时取队列，空闲时周期性调用 [`sigrity.yield_to_ui()`](SigritySuite.sigrity.html#-yield_to_ui)，并在每条计算 API 调用前后调用它，让窗口处理输入和重绘。该接口每次处理一批事件；单个同步调用尚未返回期间，脚本仍须等待。目标版本缺少该接口时，v1.0.6 保留网络和窗口，提示「S 参数已加载，计算不可用」。
+1. **确认就绪。** 入口线程先[加载并选择矩阵](#在原视图中更新-s-参数曲线)。加载成功且接收线程就绪后，再开放计算。若无法处理界面事件，可保留已加载的网络供手动查看。
+2. **分开接收与执行。** 后台线程校验完整请求和序号，放入有界队列。入口线程按顺序执行，每次处理完一份任务再取下一份。避免在接收线程或 Qt、Win32 定时器回调中调用曲线接口。
+3. **给窗口处理事件的机会。** 入口线程用短超时取任务，空闲时和每次计算调用前后执行 [`sigrity.yield_to_ui()`](SigritySuite.sigrity.html#-yield_to_ui)。它每次处理一批事件，单次同步调用仍需等待返回。
 
 ### 「已发送」后没有曲线，先查哪一层？
 
-按任务号查看 **Cadence 脚本输出**。每条计算 API 之前立即输出 `calling`，正常返回后输出 `returned`；这些是本地诊断日志，无需发回控制端。
+单向发送只能确认请求已写出。需要区分完成、异常和网络变化时，可由内部脚本按任务号回报结果。连接中断时先核对原视图，避免重复执行。排查时按任务号对照脚本在调用前后记录的 `calling` 和 `returned`：
 
 | 现场记录 | 下一步 |
 | --- | --- |
-| 控制端只有「已发送」，Cadence 找不到该任务的 `calling` | 检查原会话的收包、校验、入队，以及 `-py` 线程是否还在取任务。 |
-| 有 `PSXT #2: calling viewMgr.operate_expression PSFEXT`，没有匹配的 `returned` | 查看紧随其后的异常堆栈。有异常就按报错排查；无异常时，记录这条尚未确认返回的调用及其参数。 |
-| 调用均有 `returned` | 到原活动视图核对目标曲线，并实际操作窗口确认响应。`None` 是部分接口的正常返回值。 |
+| 找不到该任务的 `calling` | 检查收包、入队、入口线程取任务和调用前的网络核对。 |
+| 只有 `calling` | 先查异常堆栈。没有异常记录时，记下尚未确认返回的接口和参数。 |
+| 调用均有 `returned` | 到原活动视图核对目标曲线及可见性。部分接口正常返回 `None`。 |
+
+## 在原视图中更新 S 参数曲线
+
+**加载后视图空白。** [`load_curve_files`](SigritySuite.curvedb.html#-load_curve_files) 接收路径列表；用 [`find_network`](SigritySuite.curvedb.html#-find_network) 查找单个网络后，以 [`select_matrix_element`](SigritySuite.curvedb.html#Network-select_matrix_element) 选择矩阵。选取完整的 N 端口单端矩阵时，`CurveSet` 用 `SZY`，子矩阵行、列范围都填 `1-N`（N 换成实际端口数）。若随后用 [`display_all_curves`](SigritySuite.curvedb.html#CurveViewManager-display_all_curves) 对该网络传入 `False`，原始曲线会隐藏，仍可用于表达式计算。
+
+**换过网络或视图。** 单网络脚本可在每次[取得视图管理器](SigritySuite.curvedb.html#-get_view_manager)、删除或创建曲线前，用 [`get_loaded_networks()`](SigritySuite.curvedb.html#-get_loaded_networks) 检查网络数量，并将 `file_path_name` 与首次加载的绝对路径规范化后比较。若不匹配，停止更新。即使重新导入同一路径，也要重新确认矩阵编号和活动视图。
+
+**重算后仍有旧结果。** [`delete_curves`](SigritySuite.curvedb.html#-delete_curves) 省略 `Network` 时，`Curve` 填独立曲线名列表；指定 `Network` 时则填端口对列表。更新表达式曲线时，逐条清理上次生成的结果，只用 [`operate_expression`](SigritySuite.curvedb.html#CurveViewManager-operate_expression) 重建本次需要的曲线。只忽略已确认目标曲线不存在的错误。
+
+### 串扰功率和与差分系数
+
+`S1[响应,激励]` 的行列从 1 开始。对每个激励，先求复耦合量 `A`：单端取对应矩阵元素；差分按响应和激励的正负端组合为 `0.5*(Spp-Spn-Snp+Snn)`。先做复数加减，再用 `real(A)^2+imag(A)^2` 求模平方，最后对各路求和。纵轴为 `S Amplitude (dB)` 时，表达式返回功率和的平方根，由视图完成 dB 换算。
+
+| 现象 | 核对方法 |
+| --- | --- |
+| 单独计算远端、近端串扰正常，合并 PSXT 报 `Wildcard signs are misused!` | 目标环境曾拒绝在 `real()`、`imag()` 中引用中间曲线名。将 PSFEXT 和 PSNEXT 各自使用的原始矩阵项合并后再求功率和。 |
+| 差分曲线整体偏高约 3 dB | 先核对配对、参考阻抗和频点。若把各路共有的 `0.5` 提到根号外，令 `P` 为未乘系数的模平方和。目标环境实测，相对 `Sqrt(P)`，`Sqrt(P)/2` 只下降约 3 dB，`0.5*Sqrt(P)` 下降约 6 dB，符合幅度减半的预期。系数只用一次。 |
+
+### 频率标记的位置与更新
+
+用 [`add_marker`](SigritySuite.curvedb.html#CurveViewManager-add_marker) 添加竖线时，先核对 `Ref` 的单位。按 Hz 定位时，8 GHz 对应 `8e9`。保留返回的标记对象，移动位置或隐藏 Y 值标签时直接用 [`set_property`](SigritySuite.curvedb.html#Marker-set_property) 更新 `Ref` 或 `ShowYValue`，避免重复添加。清除时在同一视图把原对象传给 [`delete_marker`](SigritySuite.curvedb.html#CurveViewManager-delete_marker)。
 
 ## Touchstone 导出：处理同名 `.ckt` 文件
 
